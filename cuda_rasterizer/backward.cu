@@ -11,13 +11,14 @@
 
 #include "backward.h"
 #include "auxiliary.h"
+#include "math.h"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 namespace cg = cooperative_groups;
 
 // Backward pass for conversion of spherical harmonics to RGB for
 // each Gaussian.
-__device__ void computeColorFromSH(int idx, int deg, int max_coeffs, const glm::vec3* means, glm::vec3 campos, const float* dc, const float* shs, const bool* clamped, const glm::vec3* dL_dcolor, glm::vec3* dL_dmeans, glm::vec3* dL_ddc, glm::vec3* dL_dshs)
+__device__ void computeColorFromSH(int idx, int deg, int max_coeffs, const glm::vec3* means, glm::vec3 campos, const float* dc, const float* shs, const bool* clamped, const glm::vec3* dL_dcolor, glm::vec3* dL_dmeans, glm::vec3* dL_ddc, glm::vec3* dL_dshs, float *dL_dtau)
 {
 	// Compute intermediate values, as it is done during forward
 	glm::vec3 pos = means[idx];
@@ -138,6 +139,10 @@ __device__ void computeColorFromSH(int idx, int deg, int max_coeffs, const glm::
 	// that is caused because the mean affects the view-dependent color.
 	// Additional mean gradient is accumulated in below methods.
 	dL_dmeans[idx] += glm::vec3(dL_dmean.x, dL_dmean.y, dL_dmean.z);
+
+	dL_dtau[6 * idx + 0] += -dL_dmean.x;
+	dL_dtau[6 * idx + 1] += -dL_dmean.y;
+	dL_dtau[6 * idx + 2] += -dL_dmean.z;
 }
 
 // Backward version of INVERSE 2D covariance matrix computation
@@ -152,7 +157,8 @@ __global__ void computeCov2DCUDA(int P,
 	const float* view_matrix,
 	const float* dL_dconics,
 	float3* dL_dmeans,
-	float* dL_dcov)
+	float* dL_dcov,
+	float *dL_dtau)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P || !(radii[idx] > 0))
@@ -265,6 +271,23 @@ __global__ void computeCov2DCUDA(int P,
 	float dL_dty = y_grad_mul * -h_y * tz2 * dL_dJ12;
 	float dL_dtz = -h_x * tz2 * dL_dJ00 - h_y * tz2 * dL_dJ11 + (2 * h_x * t.x) * tz3 * dL_dJ02 + (2 * h_y * t.y) * tz3 * dL_dJ12;
 
+	SE3 T_CW = SE3(view_matrix);
+	mat33 R = T_CW.R().data();
+	mat33 RT = R.transpose();
+	float3 t_ = T_CW.t();
+	mat33 dpC_drho = mat33::identity();
+	mat33 dpC_dtheta = -mat33::skew_symmetric(t);
+	float dL_dt[6];
+	for (int i = 0; i < 3; i++) {
+		float3 c_rho = dpC_drho.cols[i];
+		float3 c_theta = dpC_dtheta.cols[i];
+		dL_dt[i] = dL_dtx * c_rho.x + dL_dty * c_rho.y + dL_dtz * c_rho.z;
+		dL_dt[i + 3] = dL_dtx * c_theta.x + dL_dty * c_theta.y + dL_dtz * c_theta.z;
+	}
+	for (int i = 0; i < 6; i++) {
+		dL_dtau[6 * idx + i] += dL_dt[i];
+	}
+
 	// Account for transformation of mean to t
 	// t = transformPoint4x3(mean, view_matrix);
 	float3 dL_dmean = transformVec4x3Transpose({ dL_dtx, dL_dty, dL_dtz }, view_matrix);
@@ -273,6 +296,54 @@ __global__ void computeCov2DCUDA(int P,
 	// that is caused because the mean affects the covariance matrix.
 	// Additional mean gradient is accumulated in BACKWARD::preprocess.
 	dL_dmeans[idx] = dL_dmean;
+
+	float dL_dW00 = J[0][0] * dL_dT00;
+	float dL_dW01 = J[0][0] * dL_dT01;
+	float dL_dW02 = J[0][0] * dL_dT02;
+	float dL_dW10 = J[1][1] * dL_dT10;
+	float dL_dW11 = J[1][1] * dL_dT11;
+	float dL_dW12 = J[1][1] * dL_dT12;
+	float dL_dW20 = J[0][2] * dL_dT00 + J[1][2] * dL_dT10;
+	float dL_dW21 = J[0][2] * dL_dT01 + J[1][2] * dL_dT11;
+	float dL_dW22 = J[0][2] * dL_dT02 + J[1][2] * dL_dT12;
+
+	float3 c1 = R.cols[0];
+	float3 c2 = R.cols[1];
+	float3 c3 = R.cols[2];
+
+	float dL_dW_data[9];
+	dL_dW_data[0] = dL_dW00;
+	dL_dW_data[3] = dL_dW01;
+	dL_dW_data[6] = dL_dW02;
+	dL_dW_data[1] = dL_dW10;
+	dL_dW_data[4] = dL_dW11;
+	dL_dW_data[7] = dL_dW12;
+	dL_dW_data[2] = dL_dW20;
+	dL_dW_data[5] = dL_dW21;
+	dL_dW_data[8] = dL_dW22;
+
+	mat33 dL_dW(dL_dW_data);
+	float3 dL_dWc1 = dL_dW.cols[0];
+	float3 dL_dWc2 = dL_dW.cols[1];
+	float3 dL_dWc3 = dL_dW.cols[2];
+
+	mat33 n_W1_x = -mat33::skew_symmetric(c1);
+	mat33 n_W2_x = -mat33::skew_symmetric(c2);
+	mat33 n_W3_x = -mat33::skew_symmetric(c3);
+
+	float3 dL_dtheta = {};
+	dL_dtheta.x = dot(dL_dWc1, n_W1_x.cols[0]) + dot(dL_dWc2, n_W2_x.cols[0]) +
+				dot(dL_dWc3, n_W3_x.cols[0]);
+	dL_dtheta.y = dot(dL_dWc1, n_W1_x.cols[1]) + dot(dL_dWc2, n_W2_x.cols[1]) +
+				dot(dL_dWc3, n_W3_x.cols[1]);
+	dL_dtheta.z = dot(dL_dWc1, n_W1_x.cols[2]) + dot(dL_dWc2, n_W2_x.cols[2]) +
+				dot(dL_dWc3, n_W3_x.cols[2]);
+
+	// Gradients of loss w.r.t. rotation parameters
+	dL_dtau[6 * idx + 3] += dL_dtheta.x;
+	dL_dtau[6 * idx + 4] += dL_dtheta.y;
+	dL_dtau[6 * idx + 5] += dL_dtheta.z;
+
 }
 
 // Backward pass for the conversion of scale and rotation to a 
@@ -357,15 +428,19 @@ __global__ void preprocessCUDA(
 	const glm::vec4* rotations,
 	const float scale_modifier,
 	const float* proj,
+	const float* proj_raw,
+	const float* viewmatrix,
 	const glm::vec3* campos,
 	const float4* dL_dmean2D,
 	glm::vec3* dL_dmeans,
 	float* dL_dcolor,
+	float* dL_ddepth,
 	float* dL_dcov3D,
 	float* dL_ddc,
 	float* dL_dsh,
 	glm::vec3* dL_dscale,
-	glm::vec4* dL_drot)
+	glm::vec4* dL_drot,
+	float* dL_dtau)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P || !(radii[idx] > 0))
@@ -390,9 +465,77 @@ __global__ void preprocessCUDA(
 	// of cov2D and following SH conversion also affects it.
 	dL_dmeans[idx] += dL_dmean;
 
+	float alpha = 1.0f * m_w;
+	float beta = -m_hom.x * m_w * m_w;
+	float gamma = -m_hom.y * m_w * m_w;
+
+	float a = proj_raw[0];
+	float b = proj_raw[5];
+	float c = proj_raw[10];
+	float d = proj_raw[14];
+	float e = proj_raw[11];
+
+	SE3 T_CW(viewmatrix);
+	mat33 R = T_CW.R().data();
+	mat33 RT = R.transpose();
+	float3 t = T_CW.t();
+	float3 p_C = T_CW * m;
+	mat33 dp_C_d_rho = mat33::identity();
+	mat33 dp_C_d_theta = -mat33::skew_symmetric(p_C);
+
+	float3 d_proj_dp_C1 = make_float3(alpha * a, 0.f, beta * e);
+	float3 d_proj_dp_C2 = make_float3(0.f, alpha * b, gamma * e);
+
+	mat33 dp_C_d_rho_T = dp_C_d_rho.transpose();
+	mat33 dp_C_d_theta_T = dp_C_d_theta.transpose();
+	float3 d_proj_dp_C1_d_rho = dp_C_d_rho_T * d_proj_dp_C1;
+	float3 d_proj_dp_C2_d_rho = dp_C_d_rho_T * d_proj_dp_C2;
+	float3 d_proj_dp_C1_d_theta = dp_C_d_theta_T * d_proj_dp_C1;
+	float3 d_proj_dp_C2_d_theta = dp_C_d_theta_T * d_proj_dp_C2;
+
+	float2 dmean2D_dtau[6];
+	dmean2D_dtau[0].x = d_proj_dp_C1_d_rho.x;
+	dmean2D_dtau[1].x = d_proj_dp_C1_d_rho.y;
+	dmean2D_dtau[2].x = d_proj_dp_C1_d_rho.z;
+	dmean2D_dtau[3].x = d_proj_dp_C1_d_theta.x;
+	dmean2D_dtau[4].x = d_proj_dp_C1_d_theta.y;
+	dmean2D_dtau[5].x = d_proj_dp_C1_d_theta.z;
+
+	dmean2D_dtau[0].y = d_proj_dp_C2_d_rho.x;
+	dmean2D_dtau[1].y = d_proj_dp_C2_d_rho.y;
+	dmean2D_dtau[2].y = d_proj_dp_C2_d_rho.z;
+	dmean2D_dtau[3].y = d_proj_dp_C2_d_theta.x;
+	dmean2D_dtau[4].y = d_proj_dp_C2_d_theta.y;
+	dmean2D_dtau[5].y = d_proj_dp_C2_d_theta.z;
+
+	float dL_dt[6];
+	for (int i = 0; i < 6; i++) {
+		dL_dt[i] = dL_dmean2D[idx].x * dmean2D_dtau[i].x + dL_dmean2D[idx].y * dmean2D_dtau[i].y;
+	}
+	for (int i = 0; i < 6; i++) {
+		dL_dtau[6 * idx + i] += dL_dt[i];
+	}
+
+	// Compute gradient update due to computing depths
+	// p_orig = m
+	// p_view = transformPoint4x3(p_orig, viewmatrix);
+	// depth = p_view.z;
+	// dL/dp = dL/ddepth * d(depth)/dp = dL/ddepth * [viewmatrix[2], viewmatrix[6], viewmatrix[10]]
+	float dL_dpCz = dL_ddepth[idx];
+	dL_dmeans[idx].x += dL_dpCz * viewmatrix[2];
+	dL_dmeans[idx].y += dL_dpCz * viewmatrix[6];
+	dL_dmeans[idx].z += dL_dpCz * viewmatrix[10];
+
+	for (int i = 0; i < 3; i++) {
+		float3 c_rho = dp_C_d_rho.cols[i];
+		float3 c_theta = dp_C_d_theta.cols[i];
+		dL_dtau[6 * idx + i] += dL_dpCz * c_rho.z;
+		dL_dtau[6 * idx + i + 3] += dL_dpCz * c_theta.z;
+	}
+
 	// Compute gradient updates due to computing colors from SHs
 	if (shs)
-		computeColorFromSH(idx, D, M, (glm::vec3*)means, *campos, dc, shs, clamped, (glm::vec3*)dL_dcolor, (glm::vec3*)dL_dmeans, (glm::vec3*)dL_ddc, (glm::vec3*)dL_dsh);
+		computeColorFromSH(idx, D, M, (glm::vec3*)means, *campos, dc, shs, clamped, (glm::vec3*)dL_dcolor, (glm::vec3*)dL_dmeans, (glm::vec3*)dL_ddc, (glm::vec3*)dL_dsh, dL_dtau);
 
 	// Compute gradient updates due to computing covariance from scale/rotation
 	if (scales)
@@ -412,15 +555,18 @@ PerGaussianRenderCUDA(
 	const float2* __restrict__ points_xy_image,
 	const float4* __restrict__ conic_opacity,
 	const float* __restrict__ colors,
+	const float* __restrict__ depths,
 	const float* __restrict__ final_Ts,
 	const uint32_t* __restrict__ n_contrib,
 	const uint32_t* __restrict__ max_contrib,
 	const float* __restrict__ pixel_colors,
 	const float* __restrict__ dL_dpixels,
+	const float* __restrict__ dL_dpixels_depth,
 	float4* __restrict__ dL_dmean2D,
 	float4* __restrict__ dL_dconic2D,
 	float* __restrict__ dL_dopacity,
-	float* __restrict__ dL_dcolors
+	float* __restrict__ dL_dcolors,
+	float* __restrict__ dL_ddepths
 ) {
 	// global_bucket_idx = warp_idx
 	auto block = cg::this_thread_block();
@@ -456,12 +602,14 @@ PerGaussianRenderCUDA(
 	float2 xy = {0.0f, 0.0f};
 	float4 con_o = {0.0f, 0.0f, 0.0f, 0.0f};
 	float c[C] = {0.0f};
+	float depth = 0.0f;
 	if (valid_splat) {
 		gaussian_idx = point_list[splat_idx_global];
 		xy = points_xy_image[gaussian_idx];
 		con_o = conic_opacity[gaussian_idx];
 		for (int ch = 0; ch < C; ++ch)
 			c[ch] = colors[gaussian_idx * C + ch];
+		depth = depths[gaussian_idx];
 	}
 
 	// Gradient accumulation variables
@@ -474,6 +622,7 @@ PerGaussianRenderCUDA(
 	float Register_dL_dconic2D_w = 0.0f;
 	float Register_dL_dopacity = 0.0f;
 	float Register_dL_dcolors[C] = {0.0f};
+	float Register_dL_ddepth = 0.0f;
 	
 	// tile metadata
 	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
@@ -486,6 +635,10 @@ PerGaussianRenderCUDA(
 	float last_contributor;
 	float ar[C];
 	float dL_dpixel[C];
+	float accum_rec_depth = 0.0f;
+	float last_depth = 0.0f;
+	float last_alpha = 0.0f;
+	float dL_dpixel_depth = 0.0f;
 	const float ddelx_dx = 0.5 * W;
 	const float ddely_dy = 0.5 * H;
 
@@ -522,6 +675,10 @@ PerGaussianRenderCUDA(
 			ar[ch] = my_warp.shfl_up(ar[ch], 1);
 			dL_dpixel[ch] = my_warp.shfl_up(dL_dpixel[ch], 1);
 		}
+		accum_rec_depth = my_warp.shfl_up(accum_rec_depth, 1);
+		last_depth = my_warp.shfl_up(last_depth, 1);
+		last_alpha = my_warp.shfl_up(last_alpha, 1);
+		dL_dpixel_depth = my_warp.shfl_up(dL_dpixel_depth, 1);
 
 		// which pixel index should this thread deal with?
 		int idx = i - my_warp.thread_rank();
@@ -542,6 +699,10 @@ PerGaussianRenderCUDA(
 			for (int ch = 0; ch < C; ++ch) {
 				dL_dpixel[ch] = dL_dpixels[ch * H * W + pix_id];
 			}
+			dL_dpixel_depth = dL_dpixels_depth[pix_id];
+			accum_rec_depth = 0.0f;
+			last_depth = 0.0f;
+			last_alpha = 0.0f;
 		}
 
 		// do work
@@ -568,6 +729,13 @@ PerGaussianRenderCUDA(
 				Register_dL_dcolors[ch] += dchannel_dcolor * dL_dchannel;
 				dL_dalpha += (c[ch] * T + one_minus_alpha_reci * ar[ch]) * dL_dchannel;
 			}
+			// Depth gradient contribution
+			accum_rec_depth = last_alpha * last_depth + (1.0f - last_alpha) * accum_rec_depth;
+			dL_dalpha += (depth - accum_rec_depth) * dL_dpixel_depth;
+			Register_dL_ddepth += dchannel_dcolor * dL_dpixel_depth;
+			last_depth = depth;
+			last_alpha = alpha;
+			
 			float bg_dot_dpixel = 0.0f;
 			for (int ch = 0; ch < C; ++ch) {
 				bg_dot_dpixel += bg_color[ch] * dL_dpixel[ch];
@@ -615,6 +783,7 @@ PerGaussianRenderCUDA(
 		for (int ch = 0; ch < C; ++ch) {
 			atomicAdd(&dL_dcolors[gaussian_idx * C + ch], Register_dL_dcolors[ch]);
 		}
+		atomicAdd(&dL_ddepths[gaussian_idx], Register_dL_ddepth);
 	}
 }
 
@@ -796,6 +965,7 @@ void BACKWARD::preprocess(
 	const float* cov3Ds,
 	const float* viewmatrix,
 	const float* projmatrix,
+	const float* projmatrix_raw,
 	const float focal_x, float focal_y,
 	const float tan_fovx, float tan_fovy,
 	const glm::vec3* campos,
@@ -803,11 +973,13 @@ void BACKWARD::preprocess(
 	const float* dL_dconic,
 	glm::vec3* dL_dmean3D,
 	float* dL_dcolor,
+	float* dL_ddepth,
 	float* dL_dcov3D,
 	float* dL_ddc,
 	float* dL_dsh,
 	glm::vec3* dL_dscale,
-	glm::vec4* dL_drot)
+	glm::vec4* dL_drot,
+	float* dL_dtau)
 {
 	// Propagate gradients for the path of 2D conic matrix computation. 
 	// Somewhat long, thus it is its own kernel rather than being part of 
@@ -825,7 +997,8 @@ void BACKWARD::preprocess(
 		viewmatrix,
 		dL_dconic,
 		(float3*)dL_dmean3D,
-		dL_dcov3D);
+		dL_dcov3D,
+		dL_dtau);
 
 	// Propagate gradients for remaining steps: finish 3D mean gradients,
 	// propagate color gradients to SH (if desireD), propagate 3D covariance
@@ -841,15 +1014,19 @@ void BACKWARD::preprocess(
 		(glm::vec4*)rotations,
 		scale_modifier,
 		projmatrix,
+		projmatrix_raw,
+		viewmatrix,
 		campos,
 		(float4*)dL_dmean2D,
 		(glm::vec3*)dL_dmean3D,
 		dL_dcolor,
+		dL_ddepth,
 		dL_dcov3D,
 		dL_ddc,
 		dL_dsh,
 		dL_dscale,
-		dL_drot);
+		dL_drot,
+		dL_dtau);
 }
 
 void BACKWARD::render(

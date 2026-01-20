@@ -287,6 +287,8 @@ renderCUDA(
 	float* __restrict__ pixel_colors,
 	const float* __restrict__ bg_color,
 	float* __restrict__ out_color,
+	const float* __restrict__ depth,
+	float* __restrict__ out_depth,
 	int* __restrict__ radii,
 	const int* __restrict__ metric_map,
 	bool get_flag,
@@ -327,6 +329,7 @@ renderCUDA(
 	__shared__ int collected_id[BLOCK_SIZE];
 	__shared__ float2 collected_xy[BLOCK_SIZE];
 	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
+	__shared__ float collected_depth[BLOCK_SIZE];
 	// __shared__ float collected_radius2[BLOCK_SIZE];
 
 	// Initialize helper variables
@@ -334,6 +337,7 @@ renderCUDA(
 	uint32_t contributor = 0;
 	uint32_t last_contributor = 0;
 	float C[CHANNELS] = { 0 };
+	float D = 0.0f;
 
 	int contribs = 0;
 	// Iterate over batches until all done or range is complete
@@ -352,6 +356,7 @@ renderCUDA(
 			collected_id[block.thread_rank()] = coll_id;
 			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
 			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
+			collected_depth[block.thread_rank()] = depth[coll_id];
 			// collected_radius2[block.thread_rank()] = radii[coll_id] * radii[coll_id];
 		}
 		block.sync();
@@ -397,6 +402,7 @@ renderCUDA(
 			// Eq. (3) from 3D Gaussian splatting paper.
 			for (int ch = 0; ch < CHANNELS; ch++)
 				C[ch] += features[collected_id[j] * CHANNELS + ch] * alpha * T;
+			D += collected_depth[j] * alpha * T;
 
 			if(get_flag)
 			{
@@ -426,6 +432,7 @@ renderCUDA(
 			pixel_colors[ch * H * W + pix_id] = C[ch];
 			out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
 		}
+		out_depth[pix_id] = D;
 	}
 
 	// max reduce the last contributor
@@ -454,6 +461,8 @@ void FORWARD::render(
 	float* pixel_colors,
 	const float* bg_color,
 	float* out_color,
+	const float* depth,
+	float* out_depth,
 	char* img_contrib_scan,
 	size_t scan_size,
 	int* radii,
@@ -476,6 +485,8 @@ void FORWARD::render(
 		pixel_colors,
 		bg_color,
 		out_color,
+		depth,
+		out_depth,
 		radii,
 		metric_map,
 		get_flag,

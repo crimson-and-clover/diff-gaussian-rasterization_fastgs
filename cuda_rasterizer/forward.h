@@ -68,6 +68,8 @@ namespace FORWARD
 		float* pixel_colors,
 		const float* bg_color,
 		float* out_color,
+		const float* depth,
+		float* out_depth,
 		char* img_contrib_scan,
 		size_t scan_size,
 		int* radii,
