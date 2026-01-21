@@ -271,7 +271,7 @@ __global__ void computeCov2DCUDA(int P,
 	float dL_dty = y_grad_mul * -h_y * tz2 * dL_dJ12;
 	float dL_dtz = -h_x * tz2 * dL_dJ00 - h_y * tz2 * dL_dJ11 + (2 * h_x * t.x) * tz3 * dL_dJ02 + (2 * h_y * t.y) * tz3 * dL_dJ12;
 
-	SE3 T_CW = SE3(view_matrix);
+	SE3 T_CW(view_matrix);
 	mat33 R = T_CW.R().data();
 	mat33 RT = R.transpose();
 	float3 t_ = T_CW.t();
@@ -550,7 +550,7 @@ PerGaussianRenderCUDA(
 	int W, int H, int B,
 	const uint32_t* __restrict__ per_tile_bucket_offset,
 	const uint32_t* __restrict__ bucket_to_tile,
-	const float* __restrict__ sampled_T, const float* __restrict__ sampled_ar,
+	const float* __restrict__ sampled_T, const float* __restrict__ sampled_ar, const float* __restrict__ sampled_depth,
 	const float* __restrict__ bg_color,
 	const float2* __restrict__ points_xy_image,
 	const float4* __restrict__ conic_opacity,
@@ -560,6 +560,7 @@ PerGaussianRenderCUDA(
 	const uint32_t* __restrict__ n_contrib,
 	const uint32_t* __restrict__ max_contrib,
 	const float* __restrict__ pixel_colors,
+	const float* __restrict__ pixel_depths,
 	const float* __restrict__ dL_dpixels,
 	const float* __restrict__ dL_dpixels_depth,
 	float4* __restrict__ dL_dmean2D,
@@ -634,10 +635,8 @@ PerGaussianRenderCUDA(
 	float T_final;
 	float last_contributor;
 	float ar[C];
+	float ar_depth = 0.0f;
 	float dL_dpixel[C];
-	float accum_rec_depth = 0.0f;
-	float last_depth = 0.0f;
-	float last_alpha = 0.0f;
 	float dL_dpixel_depth = 0.0f;
 	const float ddelx_dx = 0.5 * W;
 	const float ddely_dy = 0.5 * H;
@@ -645,24 +644,29 @@ PerGaussianRenderCUDA(
   // shared memory
   __shared__ float Shared_sampled_ar[32 * C + 1];
   sampled_ar += global_bucket_idx * BLOCK_SIZE * C;
+  sampled_depth += global_bucket_idx * BLOCK_SIZE;
+  __shared__ float Shared_sampled_depth[32];
   __shared__ float Shared_pixels[32 * C];
+  __shared__ float Shared_pixel_depths[32];
 
 	// iterate over all pixels in the tile
   	#pragma unroll
 	for (int i = 0; i < BLOCK_SIZE + 31; ++i) {
-    if (i % 32 == 0) {
-      for (int ch = 0; ch < C; ++ch) {
-        int shift = BLOCK_SIZE * ch + i + block.thread_rank();
-        Shared_sampled_ar[ch * 32 + block.thread_rank()] = sampled_ar[shift];
-      }
-      const uint32_t local_id = i + block.thread_rank();
-      const uint2 pix = {pix_min.x + local_id % BLOCK_X, pix_min.y + local_id / BLOCK_X};
-      const uint32_t id = W * pix.y + pix.x;
-      for (int ch = 0; ch < C; ++ch) {
-        Shared_pixels[ch * 32 + block.thread_rank()] = pixel_colors[ch * H * W + id];
-      }
-      block.sync();
-    }
+		if (i % 32 == 0) {
+			for (int ch = 0; ch < C; ++ch) {
+				int shift = BLOCK_SIZE * ch + i + block.thread_rank();
+				Shared_sampled_ar[ch * 32 + block.thread_rank()] = sampled_ar[shift];
+			}
+			Shared_sampled_depth[block.thread_rank()] = sampled_depth[i + block.thread_rank()];
+			const uint32_t local_id = i + block.thread_rank();
+			const uint2 pix = {pix_min.x + local_id % BLOCK_X, pix_min.y + local_id / BLOCK_X};
+			const uint32_t id = W * pix.y + pix.x;
+			for (int ch = 0; ch < C; ++ch) {
+				Shared_pixels[ch * 32 + block.thread_rank()] = pixel_colors[ch * H * W + id];
+			}
+			Shared_pixel_depths[block.thread_rank()] = pixel_depths[id];
+			block.sync();
+		}
 
 		// SHUFFLING
 
@@ -675,9 +679,6 @@ PerGaussianRenderCUDA(
 			ar[ch] = my_warp.shfl_up(ar[ch], 1);
 			dL_dpixel[ch] = my_warp.shfl_up(dL_dpixel[ch], 1);
 		}
-		accum_rec_depth = my_warp.shfl_up(accum_rec_depth, 1);
-		last_depth = my_warp.shfl_up(last_depth, 1);
-		last_alpha = my_warp.shfl_up(last_alpha, 1);
 		dL_dpixel_depth = my_warp.shfl_up(dL_dpixel_depth, 1);
 
 		// which pixel index should this thread deal with?
@@ -694,15 +695,13 @@ PerGaussianRenderCUDA(
       		int ii = i % 32;
 			for (int ch = 0; ch < C; ++ch) 
 				ar[ch] = -Shared_pixels[ch * 32 + ii] + Shared_sampled_ar[ch * 32 + ii];
+			ar_depth = -Shared_pixel_depths[ii] + Shared_sampled_depth[ii];
 			T_final = final_Ts[pix_id];
 			last_contributor = n_contrib[pix_id];
 			for (int ch = 0; ch < C; ++ch) {
 				dL_dpixel[ch] = dL_dpixels[ch * H * W + pix_id];
 			}
 			dL_dpixel_depth = dL_dpixels_depth[pix_id];
-			accum_rec_depth = 0.0f;
-			last_depth = 0.0f;
-			last_alpha = 0.0f;
 		}
 
 		// do work
@@ -730,11 +729,9 @@ PerGaussianRenderCUDA(
 				dL_dalpha += (c[ch] * T + one_minus_alpha_reci * ar[ch]) * dL_dchannel;
 			}
 			// Depth gradient contribution
-			accum_rec_depth = last_alpha * last_depth + (1.0f - last_alpha) * accum_rec_depth;
-			dL_dalpha += (depth - accum_rec_depth) * dL_dpixel_depth;
+			dL_dalpha += (depth * T + one_minus_alpha_reci * ar_depth) * dL_dpixel_depth;
+			ar_depth += dchannel_dcolor * depth;
 			Register_dL_ddepth += dchannel_dcolor * dL_dpixel_depth;
-			last_depth = depth;
-			last_alpha = alpha;
 			
 			float bg_dot_dpixel = 0.0f;
 			for (int ch = 0; ch < C; ++ch) {
@@ -1036,20 +1033,24 @@ void BACKWARD::render(
 	int W, int H, int R, int B,
 	const uint32_t* per_bucket_tile_offset,
 	const uint32_t* bucket_to_tile,
-	const float* sampled_T, const float* sampled_ar,
+	const float* sampled_T, const float* sampled_ar, const float* sampled_depth,
 	const float* bg_color,
 	const float2* means2D,
 	const float4* conic_opacity,
 	const float* colors,
+	const float* depths,
 	const float* final_Ts,
 	const uint32_t* n_contrib,
 	const uint32_t* max_contrib,
 	const float* pixel_colors,
+	const float* pixel_depths,
 	const float* dL_dpixels,
+	const float* dL_dpixels_depth,
 	float4* dL_dmean2D,
 	float4* dL_dconic2D,
 	float* dL_dopacity,
-	float* dL_dcolors)
+	float* dL_dcolors,
+	float* dL_ddepths)
 {
 	const int THREADS = 32;
 	PerGaussianRenderCUDA<NUM_CHAFFELS> <<<((B*32) + THREADS - 1) / THREADS,THREADS>>>(
@@ -1058,19 +1059,23 @@ void BACKWARD::render(
 		W, H, B,
 		per_bucket_tile_offset,
 		bucket_to_tile,
-		sampled_T, sampled_ar,
+		sampled_T, sampled_ar, sampled_depth,
 		bg_color,
 		means2D,
 		conic_opacity,
 		colors,
+		depths,
 		final_Ts,
 		n_contrib,
 		max_contrib,
 		pixel_colors,
+		pixel_depths,
 		dL_dpixels,
+		dL_dpixels_depth,
 		dL_dmean2D,
 		dL_dconic2D,
 		dL_dopacity,
-		dL_dcolors
+		dL_dcolors,
+		dL_ddepths
 		);
 }

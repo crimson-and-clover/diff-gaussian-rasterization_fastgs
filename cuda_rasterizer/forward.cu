@@ -276,7 +276,7 @@ renderCUDA(
 	const uint2* __restrict__ ranges,
 	const uint32_t* __restrict__ point_list,
 	const uint32_t* __restrict__ per_tile_bucket_offset, uint32_t* __restrict__ bucket_to_tile,
-	float* __restrict__ sampled_T, float* __restrict__ sampled_ar,
+	float* __restrict__ sampled_T, float* __restrict__ sampled_ar, float* __restrict__ sampled_depth,
 	int W, int H,
 	const float2* __restrict__ points_xy_image,
 	const float* __restrict__ features,
@@ -285,6 +285,7 @@ renderCUDA(
 	uint32_t* __restrict__ n_contrib,
 	uint32_t* __restrict__ max_contrib,
 	float* __restrict__ pixel_colors,
+	float* __restrict__ pixel_depths,
 	const float* __restrict__ bg_color,
 	float* __restrict__ out_color,
 	const float* __restrict__ depth,
@@ -370,6 +371,7 @@ renderCUDA(
 				for (int ch = 0; ch < CHANNELS; ++ch) {
 					sampled_ar[(bbm * BLOCK_SIZE * CHANNELS) + ch * BLOCK_SIZE + block.thread_rank()] = C[ch];
 				}
+				sampled_depth[(bbm * BLOCK_SIZE) + block.thread_rank()] = D;
 				++bbm;
 			}
 
@@ -432,6 +434,7 @@ renderCUDA(
 			pixel_colors[ch * H * W + pix_id] = C[ch];
 			out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
 		}
+		pixel_depths[pix_id] = D;
 		out_depth[pix_id] = D;
 	}
 
@@ -450,7 +453,7 @@ void FORWARD::render(
 	const uint2* ranges,
 	const uint32_t* point_list,
 	const uint32_t* per_tile_bucket_offset, uint32_t* bucket_to_tile,
-	float* sampled_T, float* sampled_ar,
+	float* sampled_T, float* sampled_ar, float* sampled_depth,
 	int W, int H,
 	const float2* means2D,
 	const float* colors,
@@ -459,6 +462,7 @@ void FORWARD::render(
 	uint32_t* n_contrib,
 	uint32_t* max_contrib,
 	float* pixel_colors,
+	float* pixel_depths,
 	const float* bg_color,
 	float* out_color,
 	const float* depth,
@@ -474,7 +478,7 @@ void FORWARD::render(
 		ranges,
 		point_list,
 		per_tile_bucket_offset, bucket_to_tile,
-		sampled_T, sampled_ar,
+		sampled_T, sampled_ar, sampled_depth,
 		W, H,
 		means2D,
 		colors,
@@ -483,6 +487,7 @@ void FORWARD::render(
 		n_contrib,
 		max_contrib,
 		pixel_colors,
+		pixel_depths,
 		bg_color,
 		out_color,
 		depth,

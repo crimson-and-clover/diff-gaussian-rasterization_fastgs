@@ -62,6 +62,7 @@ RasterizeGaussiansCUDA(
 	const torch::Tensor& metric_map,
 	const torch::Tensor& viewmatrix,
 	const torch::Tensor& projmatrix,
+	const torch::Tensor& projmatrix_raw,
 	const float tan_fovx, 
 	const float tan_fovy,
     const int image_height,
@@ -171,6 +172,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const torch::Tensor& cov3D_precomp,
 	const torch::Tensor& viewmatrix,
     const torch::Tensor& projmatrix,
+	const torch::Tensor& projmatrix_raw,
 	const float tan_fovx,
 	const float tan_fovy,
     const torch::Tensor& dL_dout_color,
@@ -200,9 +202,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
   torch::Tensor dL_dmeans3D = torch::zeros({P, 3}, means3D.options());
   torch::Tensor dL_dmeans2D = torch::zeros({P, 4}, means3D.options());  // abs
   torch::Tensor dL_dcolors = torch::zeros({P, NUM_CHAFFELS}, means3D.options());
+  torch::Tensor dL_ddepths = torch::zeros({P, 1}, means3D.options());
   torch::Tensor dL_dconic = torch::zeros({P, 2, 2}, means3D.options());
   torch::Tensor dL_dopacity = torch::zeros({P, 1}, means3D.options());
-  torch::Tensor dL_ddepths = torch::zeros({P, 1}, means3D.options());
   torch::Tensor dL_dcov3D = torch::zeros({P, 6}, means3D.options());
   torch::Tensor dL_ddc = torch::zeros({P, 1, 3}, means3D.options());
   torch::Tensor dL_dsh = torch::zeros({P, M, 3}, means3D.options());
@@ -225,6 +227,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  cov3D_precomp.contiguous().data<float>(),
 	  viewmatrix.contiguous().data<float>(),
 	  projmatrix.contiguous().data<float>(),
+	  projmatrix_raw.contiguous().data<float>(),
 	  campos.contiguous().data<float>(),
 	  tan_fovx,
 	  tan_fovy,
