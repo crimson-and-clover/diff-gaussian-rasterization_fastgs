@@ -82,6 +82,7 @@ class _RasterizeGaussians(torch.autograd.Function):
             raster_settings.metric_map,
             raster_settings.viewmatrix,
             raster_settings.projmatrix,
+            raster_settings.projmatrix_raw,
             raster_settings.tanfovx,
             raster_settings.tanfovy,
             raster_settings.image_height,
@@ -193,6 +194,7 @@ class GaussianRasterizationSettings(NamedTuple):
     scale_modifier : float
     viewmatrix : torch.Tensor
     projmatrix : torch.Tensor
+    projmatrix_raw : torch.Tensor
     sh_degree : int
     campos : torch.Tensor
     mult : float
